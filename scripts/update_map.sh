@@ -11,6 +11,7 @@
 #
 # Usage: ./scripts/update_map.sh [--osm] [--skip-gtfs] [--skip-deploy]
 #                                [--only-pipeline | --only-routing]
+#                                [--reuse-matrix]
 #
 # Two independent axes. Which branch to build:
 #
@@ -50,6 +51,15 @@
 #                    checked in preflight, named by file rather than flag.
 #
 #   --skip-deploy    run everything locally, deploy nothing.
+#
+#   --reuse-matrix   keep the footpath matrices on disk instead of
+#                    recomputing them (~90 min saved). For re-importing
+#                    MOTIS after a change to the sidecar or the fork's
+#                    import path. Only with --only-routing and without
+#                    --osm: the matrix must describe the same stops and
+#                    the same walking surface, so preflight requires it to
+#                    be newer than the routed feed, and the build stops
+#                    if the routing prep rebuilds the Valhalla tiles.
 #
 # Deploy scope follows the branch: --only-pipeline deploys map assets,
 # --only-routing deploys Valhalla and MOTIS data. Nothing to name by hand.
@@ -91,6 +101,7 @@ DEPLOY=1
 SKIP_GTFS=0
 BRANCH=both          # both | pipeline | routing
 FROM=1               # lowest pipeline step to run (1 = everything)
+REUSE_MATRIX=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --osm)              WITH_OSM=1 ;;
@@ -98,12 +109,14 @@ while [ $# -gt 0 ]; do
     --skip-deploy)      DEPLOY=0 ;;
     --only-pipeline)    BRANCH=pipeline ;;
     --only-routing)     BRANCH=routing ;;
+    --reuse-matrix)     REUSE_MATRIX=1 ;;
     --pipeline-from)    shift; FROM="${1:-}" ;;
     --pipeline-from=*)  FROM="${1#*=}" ;;
-    -h|--help)          sed -n '2,84p' "$0"; exit 0 ;;
+    -h|--help)          sed -n '2,95p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2
        echo "usage: $0 [--osm] [--skip-gtfs] [--skip-deploy]" >&2
        echo "          [--only-pipeline | --only-routing] [--pipeline-from N]" >&2
+       echo "          [--reuse-matrix]" >&2
        exit 2 ;;
   esac
   shift
@@ -114,6 +127,19 @@ if ! [[ "$FROM" =~ ^[1-8]$ ]]; then
 fi
 if [[ $FROM -gt 1 && "$BRANCH" == "routing" ]]; then
   echo "--pipeline-from is meaningless with --only-routing (no pipeline steps run)" >&2
+  exit 2
+fi
+
+# --reuse-matrix keeps a matrix computed against the routed feed and the
+# Valhalla tiles already on disk. Anything that rebuilds either makes it
+# stale: pfaedle (only skipped by --only-routing) renews the stops, --osm
+# the walking surface.
+if [[ $REUSE_MATRIX -eq 1 && "$BRANCH" != "routing" ]]; then
+  echo "--reuse-matrix needs --only-routing (any other branch rebuilds the routed feed or runs no matrix)" >&2
+  exit 2
+fi
+if [[ $REUSE_MATRIX -eq 1 && $WITH_OSM -eq 1 ]]; then
+  echo "--reuse-matrix cannot be combined with --osm (new OSM rebuilds the tiles the matrix was walked on)" >&2
   exit 2
 fi
 
@@ -261,6 +287,20 @@ if [[ $RUN_GTFS_CHAIN -eq 0 ]]; then
   need data/gtfs_filtered/stops.txt \
        "--only-routing reuses the filtered feed for quay anchors; run a full build first"
 fi
+MATRICES=(motis/data/valhalla_footpath_matrix.csv
+          motis/data/valhalla_footpath_matrix_stroller.csv)
+if [[ $REUSE_MATRIX -eq 1 ]]; then
+  for m in "${MATRICES[@]}"; do
+    need "$m" "--reuse-matrix needs a finished matrix on disk"
+    if [[ -f "${m%.csv}.checkpoint" ]]; then
+      echo "$m is unfinished (checkpoint present) — drop --reuse-matrix" >&2; exit 1
+    fi
+    if [[ ! "$m" -nt data/gtfs_routed/shapes.txt ]]; then
+      echo "$m is older than the routed feed — its stops may have changed; drop --reuse-matrix" >&2
+      exit 1
+    fi
+  done
+fi
 if [[ $RUN_GTFS_PREP -eq 1 && $RUN_GTFS_DL -eq 0 ]]; then
   need data/gtfs/stop_times.txt \
        "the GTFS download is skipped, so step 4 needs a feed already on disk"
@@ -311,7 +351,10 @@ if [[ $RUN_OSM_EXTRACT -eq 1 ]]; then stages+=("3:osm_extract"); fi
 if [[ $RUN_GTFS_PREP   -eq 1 ]]; then stages+=("4:gtfs_prep"); fi
 if [[ $RUN_PFAEDLE     -eq 1 ]]; then stages+=("5:pfaedle"); fi
 if [[ -n "$EMIT_STEPS"       ]]; then stages+=("$EMIT_STEPS:emit"); fi
-if [[ $DO_ROUTING      -eq 1 ]]; then stages+=("routing+matrix+import"); fi
+if [[ $DO_ROUTING      -eq 1 ]]; then
+  if [[ $REUSE_MATRIX -eq 1 ]]; then stages+=("routing+import (matrix reused)")
+  else stages+=("routing+matrix+import"); fi
+fi
 echo "  branch:      $BRANCH$([[ $FROM -gt 1 ]] && echo "  (pipeline from step $FROM)")"
 echo "  stages:      ${stages[*]:-<none>}"
 echo "  OSM refresh: $([[ $WITH_OSM -eq 1 ]] && echo yes || echo no)"
@@ -390,6 +433,19 @@ if [[ $DO_ROUTING -eq 1 ]]; then
 fi
 if [[ ${#phase3[@]} -gt 0 ]]; then wait_all "${phase3[@]}"; fi
 
+# A reused matrix is only valid against the tiles it was walked on. The
+# routing prep rebuilds them on its own when its inputs moved (OSM extract,
+# elevation, admin DB, version pin), which preflight cannot predict.
+if [[ $REUSE_MATRIX -eq 1 ]]; then
+  for m in "${MATRICES[@]}"; do
+    if [[ valhalla/data/valhalla_tiles.tar -nt "$m" ]]; then
+      echo "  ✗ the routing prep rebuilt the Valhalla tiles, so $m is stale —" >&2
+      echo "    rerun without --reuse-matrix" >&2
+      exit 1
+    fi
+  done
+fi
+
 # ── Phase 4: matrix ∥ emit (6 → 7 → 8) ───────────────────────────────
 # The matrix needs pfaedle's routed feed and a serving Valhalla — not
 # the map emission. So the hours-long matrix (Valhalla-bound) overlaps
@@ -398,8 +454,14 @@ if [[ ${#phase3[@]} -gt 0 ]]; then wait_all "${phase3[@]}"; fi
 banner "Phase 4 — footpath matrix ∥ map emission (6 → 7 → 8)"
 phase4=()
 if [[ $DO_ROUTING -eq 1 ]]; then
-  run_bg matrix ./scripts/routing/setup_routing.sh --steps 5,6 --force-matrix
-  phase4+=(matrix)
+  if [[ $REUSE_MATRIX -eq 1 ]]; then
+    # Sidecar only (step 5); the import reads the matrices as they are.
+    run_bg sidecar ./scripts/routing/setup_routing.sh --steps 5
+    phase4+=(sidecar)
+  else
+    run_bg matrix ./scripts/routing/setup_routing.sh --steps 5,6 --force-matrix
+    phase4+=(matrix)
+  fi
 fi
 if [[ -n "$EMIT_STEPS" ]]; then
   run_bg emit ./scripts/rebuild_transit.sh --only "$EMIT_STEPS"

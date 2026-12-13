@@ -26,7 +26,8 @@
 #   -n, --dry-run    print the plan and the phase decisions, do nothing
 #
 # Every unrecognised argument is forwarded verbatim to update_map.sh
-# (--osm, --skip-gtfs, --skip-deploy, --only-pipeline, --only-routing).
+# (--osm, --skip-gtfs, --skip-deploy, --only-pipeline, --only-routing,
+# --reuse-matrix).
 # The build's flag surface deliberately lives on the build script; this
 # one is transport and does not interpret it.
 #
