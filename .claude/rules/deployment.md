@@ -270,7 +270,8 @@ a walk-only smoke test cannot tell you whether a quay has matrix rows at all.
 change; `--no-import` to restart on what is already there.
 
 **The sidecar cannot be transferred — only rebuilt.** `data/gtfs_motis/` is a
-hardlink farm over `data/gtfs_routed/` plus its own `stops.txt`. rsync mirrors
+hardlink farm over `data/gtfs_routed/` plus its own `stops.txt` and
+`transfers.txt` (`transit-routing.md` § Backend). rsync mirrors
 the routed feed by writing *new inodes*, so the sidecar's links keep pointing
 at the feed the Mac held before; fetching `gtfs_routed` therefore never
 refreshes it, and the superseded feed stays on disk held alive by those links.

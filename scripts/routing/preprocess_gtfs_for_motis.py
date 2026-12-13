@@ -46,17 +46,31 @@ Stops whose OSM match doesn't exist (no `platform_code`, unmatched code,
 or no platform mapped in OSM) keep their raw GTFS coord — bounded
 fallback that never makes routing worse.
 
+Second own file: `transfers.txt`, with **same-day stay-seated forks on
+buses removed** (`_prune_bus_seated_forks` below). A stay-seated transfer
+(`transfer_type=4`) joins two trips into one through-ride; nigiri expands
+every seated component into one concatenated transport per entry→exit
+path, so a vehicle whose trips each list two seated successors running on
+the same day doubles the paths at every link. A bus cannot physically
+continue as two trips, so such forks are feed errors (canonical case:
+Stadtbus Singen, where duplicate trip copies under two services made each
+link a fork — 20 links, ~1 M concatenated transports, `tt.bin` 1 → 6 GB).
+Every seated link touching such a bus fork is dropped; the ride then shows
+as a regular transfer. Train forks are real (coupled units splitting) and
+stay.
+
 Idempotent: re-running rebuilds `data/gtfs_motis/` from scratch. Cheap
-(hardlinks + one small file). Run after any transit-pipeline rebuild that
+(hardlinks + two own files). Run after any transit-pipeline rebuild that
 updates `data/gtfs_routed/`, and before `docker compose up` for MOTIS.
 """
 
 import csv
+import datetime as dt
 import json
 import os
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from math import cos, radians
 from pathlib import Path
 
@@ -147,6 +161,161 @@ def _load_identity() -> dict:
     if not IDENTITY_JSON.exists():
         sys.exit(f"missing {IDENTITY_JSON} — run pipeline step 4 first")
     return json.loads(IDENTITY_JSON.read_text())
+
+
+SEATED = "4"  # GTFS transfer_type: stay seated, same vehicle continues
+
+# Road vehicles that cannot split into two: basic GTFS bus (3) and
+# trolleybus (11), extended bus (700–799, incl. 715 demand-responsive) and
+# trolleybus (800).
+def _is_bus(route_type: str) -> bool:
+    try:
+        rt = int(route_type)
+    except (TypeError, ValueError):
+        return False
+    return rt in (3, 11, 800) or 700 <= rt <= 799
+
+
+def _service_days() -> dict:
+    """service_id → bitmask of active days (bit i = day i after the
+    base below)."""
+    def parse(s: str) -> dt.date:
+        return dt.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+
+    cal_path = GTFS_IN / "calendar.txt"
+    cal = []
+    if cal_path.exists():
+        with open(cal_path, encoding="utf-8-sig", newline="") as f:
+            cal = list(csv.DictReader(f))
+    # Base a year before the earliest calendar start; calendar_dates.txt
+    # (~250 MB) is streamed, and the rare date before the base is ignored —
+    # the masks only need to show which trips share a day.
+    base = (min(parse(r["start_date"]) for r in cal) if cal
+            else dt.date.today()) - dt.timedelta(days=366)
+    weekdays = ("monday", "tuesday", "wednesday", "thursday", "friday",
+                "saturday", "sunday")
+    days: dict = {}
+    for r in cal:
+        a, b = parse(r["start_date"]), parse(r["end_date"])
+        on = [r[w] == "1" for w in weekdays]
+        m = 0
+        for i in range((a - base).days, (b - base).days + 1):
+            if on[(base + dt.timedelta(days=i)).weekday()]:
+                m |= 1 << i
+        days[r["service_id"]] = m
+    dates_path = GTFS_IN / "calendar_dates.txt"
+    if dates_path.exists():
+        with open(dates_path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, [])
+            i_sid = header.index("service_id")
+            i_date = header.index("date")
+            i_kind = header.index("exception_type")
+            for row in reader:
+                i = (parse(row[i_date]) - base).days
+                if i < 0:
+                    continue
+                sid = row[i_sid]
+                m = days.get(sid, 0)
+                days[sid] = (m | (1 << i)) if row[i_kind] == "1" else (m & ~(1 << i))
+    return days
+
+
+def _prune_bus_seated_forks(out_path: Path) -> bool:
+    """Write `transfers.txt` to out_path without same-day bus seated forks.
+
+    A fork: one trip with ≥2 seated successors (or predecessors) of which
+    at least two run on a common day. When that pivot trip is a bus, every
+    seated link at the fork is dropped. All other rows pass through
+    unchanged, in order. Returns False (nothing written — the caller
+    hardlinks the file) when the feed has no trip-level transfer columns."""
+    src = GTFS_IN / "transfers.txt"
+    # Two streaming passes (the file is ~1.3 M rows): collect the seated
+    # links, then rewrite. Rows are copied as parsed, columns untouched.
+    with open(src, encoding="utf-8-sig", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        if not {"transfer_type", "from_trip_id", "to_trip_id"} <= set(header):
+            print("transfers.txt: no trip-level columns — hardlinked unchanged")
+            return False
+        i_type = header.index("transfer_type")
+        i_from = header.index("from_trip_id")
+        i_to = header.index("to_trip_id")
+        succ: dict = defaultdict(list)
+        pred: dict = defaultdict(list)
+        for row in reader:
+            if len(row) > i_type and row[i_type] == SEATED:
+                a, b = row[i_from], row[i_to]
+                if a and b:
+                    succ[a].append(b)
+                    pred[b].append(a)
+    candidates = {t for t, v in succ.items() if len(v) > 1}
+    candidates |= {t for t, v in pred.items() if len(v) > 1}
+
+    drop: set = set()
+    if candidates:
+        neighbours = set()
+        for t in candidates:
+            neighbours.update(succ.get(t, ()))
+            neighbours.update(pred.get(t, ()))
+        wanted = candidates | neighbours
+        bus_routes = set()
+        with open(GTFS_IN / "routes.txt", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                if _is_bus(r.get("route_type", "")):
+                    bus_routes.add(r["route_id"])
+        service = _service_days()
+        trip_days: dict = {}
+        trip_bus: dict = {}
+        with open(GTFS_IN / "trips.txt", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                t = r["trip_id"]
+                if t in wanted:
+                    trip_days[t] = service.get(r["service_id"], 0)
+                    trip_bus[t] = r["route_id"] in bus_routes
+
+        def same_day(trips) -> bool:
+            seen = 0
+            for t in trips:
+                d = trip_days.get(t, 0)
+                if seen & d:
+                    return True
+                seen |= d
+            return False
+
+        for t in candidates:
+            if not trip_bus.get(t):
+                continue
+            if len(succ.get(t, ())) > 1 and same_day(succ[t]):
+                drop.update((t, b) for b in succ[t])
+            if len(pred.get(t, ())) > 1 and same_day(pred[t]):
+                drop.update((a, t) for a in pred[t])
+
+    n_seated = 0
+    n_dropped = 0
+    by_agency_route: Counter = Counter()
+    tmp = out_path.with_suffix(".txt.tmp")
+    with open(src, encoding="utf-8-sig", newline="") as fin, \
+         open(tmp, "w", encoding="utf-8", newline="") as fout:
+        reader = csv.reader(fin)
+        writer = csv.writer(fout, lineterminator="\n")
+        writer.writerow(next(reader))
+        for row in reader:
+            if len(row) > i_type and row[i_type] == SEATED:
+                n_seated += 1
+                key = (row[i_from], row[i_to])
+                if key in drop:
+                    n_dropped += 1
+                    # Trip ids carry the route ('.ojp-92-4-F.1.TA.11.j26').
+                    t = key[0]
+                    by_agency_route[t.split(".")[1] if t.startswith(".") else t] += 1
+                    continue
+            writer.writerow(row)
+    tmp.replace(out_path)
+    top = ", ".join(f"{k} {v}" for k, v in by_agency_route.most_common(5))
+    print(f"transfers.txt: dropped {n_dropped} of {n_seated} stay-seated "
+          f"links at same-day bus forks" + (f" (top: {top})" if top else ""))
+    return True
 
 
 def main() -> None:
@@ -253,6 +422,11 @@ def main() -> None:
         writer.writerows(rows)
     tmp.replace(GTFS_OUT / "stops.txt")
 
+    own_files = {"stops.txt"}
+    if ((GTFS_IN / "transfers.txt").exists()
+            and _prune_bus_seated_forks(GTFS_OUT / "transfers.txt")):
+        own_files.add("transfers.txt")
+
     # Hardlink everything else. Symlinks would work on native Linux but
     # Docker Desktop on macOS may not follow them through the bind mount.
     # On native Linux the pfaedle container writes gtfs_routed/ as root,
@@ -262,7 +436,7 @@ def main() -> None:
     # copy elsewhere. macOS never takes this branch.
     n_hardlinked = 0
     for src in GTFS_IN.iterdir():
-        if not src.is_file() or src.name == "stops.txt":
+        if not src.is_file() or src.name in own_files:
             continue
         dst = GTFS_OUT / src.name
         try:

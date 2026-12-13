@@ -68,7 +68,7 @@ run()    { if [ "$DRY_RUN" -eq 1 ]; then printf '\033[2m   would run: %s\033[0m\
 # ── Preflight ────────────────────────────────────────────────────────
 banner "Preflight"
 if ! docker info >/dev/null 2>&1; then
-	echo "docker is not running — start Docker Desktop and retry" >&2
+	echo "docker is not running — run colima start and retry" >&2
 	exit 1
 fi
 for f in motis/data/tt.bin motis/data/valhalla_footpath_matrix.csv \
@@ -92,7 +92,7 @@ note "Map assets:   $(date -r static/map-assets/style.json '+%Y-%m-%d %H:%M' 2>/
 # ── 1. Sidecar consistency ───────────────────────────────────────────
 banner "1 — GTFS sidecar consistency"
 # data/gtfs_motis/ is a hardlink farm over data/gtfs_routed/ plus its own
-# platform-anchored stops.txt. rsync mirrors the routed feed by writing NEW
+# platform-anchored stops.txt and fork-pruned transfers.txt. rsync mirrors the routed feed by writing NEW
 # inodes, so after a sync the sidecar's links still point at this machine's
 # PREVIOUS feed — the sync can never refresh it, and that old feed stays on
 # disk, held alive by those links. Only preprocess_gtfs_for_motis.py rebuilds

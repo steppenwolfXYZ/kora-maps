@@ -93,7 +93,7 @@ echo "════════════════════════�
 
 # ── Prerequisite checks ─────────────────────────────────────────────
 if ! docker info >/dev/null 2>&1; then
-  echo "docker is not running — start Docker and retry" >&2
+  echo "docker is not running — start it (Mac: colima start) and retry" >&2
   exit 1
 fi
 # Steps 1-4 (network, image, OSM patch, Valhalla) need the OSM extracts

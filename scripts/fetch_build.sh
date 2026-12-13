@@ -323,8 +323,8 @@ if want routed && have routed "data/gtfs_routed/shapes.txt"; then
 		"data/gtfs_routed/" -z --delete -- "data/gtfs_routed/"
 
 	# stops.txt only: the rest of the sidecar is hardlinked from the feed
-	# just fetched, and preprocess_gtfs_for_motis.py rebuilds those links
-	# here anyway. Fetched after the feed so the pair is never
+	# just fetched (transfers.txt is derived from it deterministically),
+	# and preprocess_gtfs_for_motis.py rebuilds both here anyway. Fetched after the feed so the pair is never
 	# momentarily mismatched.
 	if rhave "data/gtfs_motis/stops.txt"; then
 		pull "MOTIS sidecar stops → data/gtfs_motis/" "data/gtfs_motis/" -z \

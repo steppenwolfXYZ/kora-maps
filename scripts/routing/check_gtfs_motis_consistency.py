@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Preflight for the MOTIS import: is `data/gtfs_motis/` internally consistent?
 
-The sidecar is a hardlink farm over `data/gtfs_routed/` with one file of
-its own — the platform-anchored `stops.txt`. That single independent file
-is also the one the old `sync_to_mac.sh` pushed on its own, which is how a
+The sidecar is a hardlink farm over `data/gtfs_routed/` with two files of
+its own — the platform-anchored `stops.txt` and `transfers.txt` (same-day
+bus seated forks pruned). The independent `stops.txt` is also the one the old `sync_to_mac.sh` pushed on its own, which is how a
 Mac ended up importing this machine's *new* `stops.txt` on top of its own
 *old* `stop_times.txt`. SBB renumbers quays between releases (Bern
 platform 8 went `ch:1:sloid:7000:0:229097` → `ch:1:sloid:7000:4:8`), so
@@ -118,8 +118,8 @@ def check(gtfs_dir: Path) -> int:
         "  /stoptimes but vanish from /plan at the affected stations.\n"
         "\n"
         "  data/gtfs_motis/ is hardlinked from data/gtfs_routed/ except for\n"
-        "  stops.txt, so the usual cause is a stops.txt that arrived on its\n"
-        "  own — check mtimes:\n"
+        "  stops.txt and transfers.txt, so the usual cause is a stops.txt\n"
+        "  that arrived on its own — check mtimes:\n"
         f"      ls -la {gtfs_dir}\n"
         "  On the data machine, regenerate the sidecar from one feed:\n"
         "      python3 scripts/routing/preprocess_gtfs_for_motis.py\n"
